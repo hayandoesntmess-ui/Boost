@@ -124,7 +124,7 @@ def read_counter(channel, post, proxy=None):
         return '?'
 
 
-def attempt_view(channel, post, proxy):
+def attempt_view(channel, post, proxy, timeout=25):
     """One full browser-like view attempt through one proxy.
     Returns (status, detail): status in {'ok','fail'}.
     'ok' = /v/ endpoint answered 'true' (accepted for processing - NOT a
@@ -141,7 +141,7 @@ def attempt_view(channel, post, proxy):
     embed = f'https://t.me/{channel}/{post}?embed=1'
     # --- step 1: fetch embed page, get data-view key + session cookies ---
     try:
-        r = s.get(embed, proxies=px, verify=verify, timeout=25,
+        r = s.get(embed, proxies=px, verify=verify, timeout=timeout,
                   headers={'Sec-Fetch-Dest': 'document',
                            'Sec-Fetch-Mode': 'navigate',
                            'Sec-Fetch-Site': 'none'})
@@ -168,7 +168,7 @@ def attempt_view(channel, post, proxy):
                             'Sec-Fetch-Dest': 'empty',
                             'Sec-Fetch-Mode': 'cors',
                             'Sec-Fetch-Site': 'same-origin'},
-                   proxies=px, verify=verify, timeout=25)
+                   proxies=px, verify=verify, timeout=timeout)
     except Exception as e:
         return 'fail', f'/v/ request: {type(e).__name__}'
     if r2.status_code == 200 and r2.text.strip() == 'true':

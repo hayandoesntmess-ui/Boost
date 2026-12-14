@@ -215,41 +215,52 @@ def harvest_proxygenerator_json(limit):
 
 
 def harvest_plain_text():
-    """Fallback diversity: ProxyScrape + GeoNode + ProxyGenerator txt tiers (HTTP/HTTPS + SOCKS)."""
-    out = []
-    jobs = []
+    """Fallback diversity: ProxyScrape + GeoNode + ProxyGenerator txt tiers.
+
+    All feeds are fetched CONCURRENTLY (they used to be sequential, which
+    alone cost ~90s per round - the single biggest time sink in the loop)."""
+    specs = []
     for name, url, scheme in PROXYSCRAPE_URLS:
         if scheme.startswith("socks") and not HAS_SOCKS:
             continue
-        try:
-            jobs.append((name, _proxy_lines(fetch_text(url, 30), scheme)))
-        except Exception as e:
-            log(f"harvest: {name} failed ({type(e).__name__})")
-    try:
-        data = json.loads(fetch_text(GEONODE_URL, 30))
-        g = []
-        for e in data.get("data", []):
-            protos = e.get("protocols") or []
-            if not (e.get("ip") and e.get("port")):
-                continue
-            if HAS_SOCKS and "socks5" in protos:
-                g.append(f"socks5h://{e['ip']}:{e['port']}")
-            elif HAS_SOCKS and "socks4" in protos:
-                g.append(f"socks4a://{e['ip']}:{e['port']}")
-            elif "http" in protos or "https" in protos:
-                g.append(f"http://{e['ip']}:{e['port']}")
-        jobs.append(("geonode", g))
-    except Exception as e:
-        log(f"harvest: geonode failed ({type(e).__name__})")
+        specs.append((name, url, scheme, "plain"))
+    specs.append(("geonode", GEONODE_URL, None, "geonode"))
     for kind, url, scheme in PG_FALLBACK_FILES:
         if kind == "socks" and not HAS_SOCKS:
             continue
         name = "pg-" + url.rsplit("/", 2)[-2] + "/" + url.rsplit("/", 1)[-1]
+        specs.append((name, url, scheme, "plain"))
+
+    def _fetch_one(spec):
+        name, url, scheme, kind = spec
         try:
-            jobs.append((name, _proxy_lines(fetch_text(url, 30), scheme)))
+            text = fetch_text(url, 30)
+            if kind == "geonode":
+                g = []
+                for e in json.loads(text).get("data", []):
+                    protos = e.get("protocols") or []
+                    if not (e.get("ip") and e.get("port")):
+                        continue
+                    if HAS_SOCKS and "socks5" in protos:
+                        g.append(f"socks5h://{e['ip']}:{e['port']}")
+                    elif HAS_SOCKS and "socks4" in protos:
+                        g.append(f"socks4a://{e['ip']}:{e['port']}")
+                    elif "http" in protos or "https" in protos:
+                        g.append(f"http://{e['ip']}:{e['port']}")
+                return name, g
+            return name, _proxy_lines(text, scheme)
         except Exception as e:
-            log(f"harvest: {name} failed ({type(e).__name__})")
-    seen = set()
+            return name, None  # fetch failed
+
+    jobs = []
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        for name, result in ex.map(_fetch_one, specs):
+            if result is None:
+                log(f"harvest: {name} failed")
+                continue
+            jobs.append((name, result))
+
+    seen, out = set(), []
     for name, urls in jobs:
         kept = 0
         for u in urls:
@@ -262,17 +273,49 @@ def harvest_plain_text():
     return out
 
 
-def harvest(max_candidates):
-    """Merge sources, dedupe by IP, order ProxyGenerator first (best metadata)."""
-    pg = harvest_proxygenerator_json(max_candidates)
+# In-memory harvest cache: continuous mode re-downloads these lists every
+# round otherwise (all.json alone is ~8MB). TTL keeps candidates rotating.
+HARVEST_TTL = 600.0  # seconds
+_harvest_cache = {"ts": 0.0, "candidates": []}
+
+
+def harvest(max_candidates, fresh_pred=None):
+    """Merge sources, dedupe by IP, drop already-fired IPs, THEN truncate.
+
+    fresh_pred(ip) -> True if this IP is still fresh for at least one target
+    post. Filtering BEFORE the max_candidates truncation is what lets later
+    rounds dig deeper into the list instead of re-seeing the same spent top-N
+    (the old order truncated first, so rounds after the first got ~nothing).
+
+    Results are cached in memory for HARVEST_TTL: if the cached list still
+    holds enough fresh candidates, no re-download happens at all."""
+    now = time.time()
+    if _harvest_cache["candidates"]:
+        cache_fresh = [c for c in _harvest_cache["candidates"]
+                       if fresh_pred is None or fresh_pred(c["ip"])]
+        enough = (not max_candidates) or len(cache_fresh) >= max_candidates
+        if now - _harvest_cache["ts"] < HARVEST_TTL and cache_fresh and enough:
+            log(f"harvest: reusing {len(cache_fresh)} fresh candidates from "
+                f"in-memory cache (age {int(now - _harvest_cache['ts'])}s < {int(HARVEST_TTL)}s TTL, "
+                f"{len(_harvest_cache['candidates']) - len(cache_fresh)} fired/dupe skipped)")
+            return cache_fresh[:max_candidates] if max_candidates else cache_fresh
+
+    pg = harvest_proxygenerator_json(0)  # full list; truncate AFTER fired-filter
     plain = harvest_plain_text()
-    seen, merged = set(), []
+    seen, merged, skipped = set(), [], 0
     for c in pg + plain:
-        if c["ip"] not in seen:
-            seen.add(c["ip"])
-            merged.append(c)
-    log(f"harvest: total {len(merged)} distinct-IP candidates "
-        f"(proxygenerator {len(pg)}, others {len(plain) - (len(merged) - len(pg))})")
+        ip = c["ip"]
+        if ip in seen:
+            continue
+        seen.add(ip)
+        if fresh_pred is not None and not fresh_pred(ip):
+            skipped += 1
+            continue
+        merged.append(c)
+    log(f"harvest: {len(merged)} fresh distinct-IP candidates "
+        f"({skipped} already-fired skipped, proxygenerator {len(pg)}, others {len(plain)})")
+    _harvest_cache["ts"] = now
+    _harvest_cache["candidates"] = merged
     return merged[:max_candidates] if max_candidates else merged
 
 
@@ -305,9 +348,10 @@ def verify_proxy(cand, probe_channel, probe_post, embed_only, timeout=12):
             return False, "no stel_ssid cookie"
         if embed_only:
             return True, "embed ok (reachability only)"
+        # Full flow: set timezone cookie then hit /v/
         s.cookies.set("stel_dt", random.choice(tg_clean.TIMEZONE_OFFSETS), domain="t.me", path="/")
         key = m.group(1)
-        # Small randomized delay to look more like a real browser
+        # Small randomized delay to look more like a real browser (bot fix)
         lo, hi = tg_clean.GAP
         if hi > lo:
             time.sleep(random.uniform(lo, hi))
@@ -390,35 +434,57 @@ def run_round(args, state, round_no):
             "each IP's one counted view on the probe post - that IS the fire. "
             "Use --probe-embed-only to verify cheaply and fire separately.")
 
-    candidates = harvest(args.max_candidates)
-    if STOP.is_set():
-        return
-    if not candidates:
-        log("round: no candidates harvested; sleeping before retry")
-        sleep_interruptible(args.interval)
-        return
-    # Keep IPs that are still fresh for at least one target post.
     fired_set = state.get("fired", {})
-    candidates = [
-        c for c in candidates
-        if any(fire_key(c["ip"], args.channel, p) not in fired_set for p in posts)
-    ]
-    if not candidates:
-        log("round: no fresh candidates - all IPs already used on all target posts; sleeping before retry")
-        sleep_interruptible(args.interval)
-        return
 
-    verified = verify_pool_impl(candidates, probe_channel, probe_post,
-                                args.probe_embed_only, args.pool_target,
-                                args.workers, args.timeout)
-    if verified:
-        write_pool(verified, Path(args.pool_file))
-        log(f"pool: wrote {len(verified)} verified proxies to {args.pool_file}")
+    # ─── Pool cache: reuse proxies verified in previous rounds ───
+    # proxies.txt holds URLs that passed embed reachability recently.
+    # They're cheap to reuse: a fetch that worked 60s ago usually still works,
+    # and a dead one simply fails the fire attempt (recorded as spent).
+    cached = []
+    if not args.no_pool_cache:
+        cached = read_pool(args.pool_file)
+        cached = [
+            {"url": u, "ip": urlparse(u).hostname or u, "source": "pool-cache",
+             "tier": None, "country": None}
+            for u in cached
+            if any(fire_key(urlparse(u).hostname or u, args.channel, p) not in fired_set
+                   for p in posts)
+        ]
+    need = max(0, args.pool_target - len(cached)) if args.pool_target else 0
+    if cached:
+        log(f"pool: reused {len(cached)} fresh cached proxies from {args.pool_file}"
+            + (f"; need {need} more from harvest" if need or not args.pool_target else ""))
+
+    # ─── Harvest only what's missing ───
+    verified = list(cached)
+    if not verified or need or not args.pool_target:
+        def _fresh(ip):
+            return any(fire_key(ip, args.channel, p) not in fired_set for p in posts)
+
+        candidates = harvest(args.max_candidates, fresh_pred=_fresh if fired_set else None)
+        if STOP.is_set():
+            return
+        if not candidates:
+            if verified:
+                log("round: harvest failed but cached pool is usable; continuing")
+            else:
+                log("round: no candidates harvested; sleeping before retry")
+                sleep_interruptible(args.interval)
+                return
+        else:
+            new_verified = verify_pool_impl(candidates, probe_channel, probe_post,
+                                            args.probe_embed_only, need,
+                                            args.workers, args.timeout)
+            if new_verified:
+                verified.extend(new_verified)
+                write_pool(verified, Path(args.pool_file))
+                log(f"pool: wrote {len(verified)} verified proxies to {args.pool_file}")
     if STOP.is_set() or args.dry_run:
         log("round: dry-run or stopping - not firing views")
         return
 
     fired = state["fired"]
+    fired_posts_before = {}  # post -> counter before fire
     for post in posts:
         if STOP.is_set():
             break
@@ -432,10 +498,11 @@ def run_round(args, state, round_no):
             continue
 
         before = tg_clean.read_counter(args.channel, post)
+        fired_posts_before[post] = before
         log(f"fire: [{args.channel}/{post}] counter before = {before}  -> firing {len(fresh)} proxies (max {args.workers} concurrent)")
         ok = fail = 0
         with ThreadPoolExecutor(max_workers=args.workers) as ex:
-            fut2cand = {ex.submit(tg_clean.attempt_view, args.channel, post, c["url"]): c
+            fut2cand = {ex.submit(tg_clean.attempt_view, args.channel, post, c["url"], args.timeout): c
                         for c in fresh}
             for fut in as_completed(fut2cand):
                 cand = fut2cand[fut]
@@ -454,18 +521,21 @@ def run_round(args, state, round_no):
                     fail += 1
                     log(f"fire: [{args.channel}/{post}] [FAIL] {cand['url']} - {detail}")
                 if STOP.is_set():
+                    for f in fut2cand:
+                        f.cancel()
                     break
         log(f"fire: round {round_no} ({args.channel}/{post}) accepted {ok}/{len(fresh)} (fail {fail})")
-        for wait in (5, 15, 30):
-            if STOP.is_set():
-                break
-            sleep_interruptible(wait)
-            if STOP.is_set():
-                break
-            now = tg_clean.read_counter(args.channel, post)
-            log(f"counter: [{args.channel}/{post}] +{wait}s readback = {now} (before {before})")
-            if now != before:
-                break
+
+    # ─── Single counter readback after all posts fired (avoids 5+15+30s waits per post) ───
+    if fired_posts_before and not STOP.is_set() and not args.dry_run:
+        if not STOP.is_set():
+            sleep_interruptible(20)
+        if not STOP.is_set():
+            for post, before in fired_posts_before.items():
+                now = tg_clean.read_counter(args.channel, post)
+                delta = int(now) - int(before) if now.isdigit() and before.isdigit() else None
+                delta_txt = f" (Δ+{delta})" if delta is not None else ""
+                log(f"counter: [{args.channel}/{post}] after readback = {now} (before {before}){delta_txt}")
 
 
 def sleep_interruptible(seconds):
@@ -483,20 +553,27 @@ def main():
                     help="multiple target post numbers/ids in the same channel (e.g. --posts 1 2 3)")
     ap.add_argument("--rounds", type=int, default=0,
                     help="number of harvest->verify->fire rounds (0 = forever)")
-    ap.add_argument("--interval", type=float, default=300,
-                    help="seconds to sleep between rounds (default 300)")
-    ap.add_argument("--pool-target", type=int, default=60,
+    ap.add_argument("--interval", type=float, default=60,
+                    help="seconds to sleep between rounds (default 60)")
+    ap.add_argument("--pool-target", type=int, default=100,
                     help="verified proxies to collect per round (0 = verify all candidates)")
-    ap.add_argument("--max-candidates", type=int, default=400,
+    ap.add_argument("--max-candidates", type=int, default=800,
                     help="max harvested candidates to probe per round (0 = all)")
-    ap.add_argument("--workers", type=int, default=25)
-    ap.add_argument("--timeout", type=int, default=12)
+    ap.add_argument("--workers", type=int, default=50,
+                    help="concurrent verify/fire workers")
+    ap.add_argument("--timeout", type=int, default=10,
+                    help="per-request timeout seconds")
     ap.add_argument("--pool-file", default=str(POOL_PATH))
     ap.add_argument("--state-file", default=str(STATE_PATH),
                     help="override state.json path (used in tests)")
-    ap.add_argument("--probe-embed-only", action="store_true",
+    ap.add_argument("--probe-embed-only", action="store_true", default=True,
                     help="verify = embed fetch only (no /v/ call). Cheap; does not "
                          "spend the IP's one-shot on the probe target.")
+    ap.add_argument("--no-embed-only", action="store_true",
+                    help="force full-flow verification (embed + /v/). Slower; spends "
+                         "each IP's one-shot view during verification.")
+    ap.add_argument("--no-pool-cache", action="store_true",
+                    help="skip reading existing proxies.txt and re-verify every round.")
     ap.add_argument("--dry-run", action="store_true",
                     help="harvest + verify only; never fire views (also skips state writes for fires)")
     ap.add_argument("--max-runtime-minutes", type=float, default=0,
@@ -508,6 +585,8 @@ def main():
     args.parsed_posts = parse_posts(args.post, args.posts)
     if not args.parsed_posts:
         ap.error("provide --post or --posts with at least one post id")
+    if args.no_embed_only:
+        args.probe_embed_only = False
 
     STATE_PATH = Path(args.state_file)
     state = load_state()

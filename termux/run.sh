@@ -57,13 +57,13 @@ case $choice in
         echo "Starting continuous daemon (Ctrl+C to stop)..."
         python3 proxy_system.py \
             --channel "$CHANNEL" --post "$POST" \
-            --rounds 0 --pool-target 20 --max-candidates 200 --interval 60 \
+            --rounds 0 --pool-target 100 --max-candidates 800 --interval 60 \
             --probe-embed-only
         ;;
     3)
         python3 proxy_system.py \
             --channel "$CHANNEL" --post "$POST" \
-            --rounds 1 --pool-target 20 --max-candidates 200 \
+            --rounds 1 --pool-target 40 --max-candidates 1000 \
             --probe-embed-only
         ;;
     4)
