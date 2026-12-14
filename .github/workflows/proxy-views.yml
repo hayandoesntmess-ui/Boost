@@ -1,0 +1,100 @@
+name: Proxy View Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Telegram channel username (without @)"
+        required: true
+        default: "qqby8bitsoftworks"
+        type: string
+      posts:
+        description: "Post number(s), comma-separated (e.g. 3 or 1,2,3)"
+        required: true
+        default: "3"
+        type: string
+      pool_target:
+        description: "Verified proxies to collect per round"
+        required: false
+        default: "40"
+        type: string
+      max_candidates:
+        description: "Max harvested candidates per round (0 = all)"
+        required: false
+        default: "0"
+        type: string
+      interval:
+        description: "Seconds to wait between rounds"
+        required: false
+        default: "120"
+        type: string
+      max_runtime_minutes:
+        description: "Stop cleanly after N minutes (max job limit is 360)"
+        required: false
+        default: "345"
+        type: string
+      probe_embed_only:
+        description: "Verify embed reachability only (preserves proxy view for fire step)"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+
+      - name: Restore fired IP state
+        uses: actions/cache@v4
+        with:
+          path: state.json
+          key: proxy-state-${{ inputs.channel }}-${{ github.run_id }}
+          restore-keys: |
+            proxy-state-${{ inputs.channel }}-
+
+      - name: Run proxy system
+        env:
+          CH: ${{ inputs.channel }}
+          POSTS: ${{ inputs.posts }}
+          POOL_TARGET: ${{ inputs.pool_target }}
+          MAX_CANDIDATES: ${{ inputs.max_candidates }}
+          INTERVAL: ${{ inputs.interval }}
+          MAX_RUNTIME: ${{ inputs.max_runtime_minutes }}
+          EMBED_ONLY: ${{ inputs.probe_embed_only }}
+        run: |
+          args=(
+            --channel "$CH"
+            --post "$POSTS"
+            --rounds 0
+            --pool-target "$POOL_TARGET"
+            --max-candidates "$MAX_CANDIDATES"
+            --interval "$INTERVAL"
+            --max-runtime-minutes "$MAX_RUNTIME"
+          )
+          if [ "$EMBED_ONLY" = "true" ]; then
+            args+=(--probe-embed-only)
+          fi
+          python3 proxy_system.py "${args[@]}"
+
+      - name: Upload logs and state
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: proxy-run-${{ github.run_id }}
+          path: |
+            system.log
+            state.json
+            proxies.txt
+          if-no-files-found: ignore
