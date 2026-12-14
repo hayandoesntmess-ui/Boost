@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.tmp
+.pocketdev/
+Free-Telegram-Proxy-main/
+Free-Telegram-Proxy-main.zip
+ProxyGenerator-main/
+ProxyGenerator-main.zip
+system.log
+termux/system.log
+state.json
+termux/state.json
+proxies*.txt
+termux/proxies.txt
+all_proxies.txt
