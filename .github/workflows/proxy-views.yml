@@ -39,15 +39,21 @@ on:
         default: true
         type: boolean
 
-  # Daily timed run. GitHub cron is UTC: 01:30 UTC = 7:00 AM IST.
-  # To change the start time, edit the cron below (minute hour, UTC).
-  # The run stops cleanly after 345 minutes (5h45m), inside GitHub's
-  # 360-minute (6-hour) job limit, leaving headroom for setup and uploads.
+  # Chained timed runs: every 6 hours, anchored at 01:30 UTC.
+  # 01:30 UTC = 7:00 AM IST, then 1:00 PM, 7:00 PM, 1:00 AM IST.
+  # Each run stops cleanly after 345 minutes (5h45m) — just before GitHub's
+  # 360-minute (6-hour) job limit — so the next scheduled run starts ~15+
+  # minutes later, keeping the system running near-continuously.
+  # Concurrency (below) serializes any overlap. GitHub cron is UTC; to
+  # shift the anchor, edit the hour list (minute hour, UTC).
   schedule:
     - cron: '30 1 * * *'
+    - cron: '30 7 * * *'
+    - cron: '30 13 * * *'
+    - cron: '30 19 * * *'
 
 concurrency:
-  group: proxy-daily
+  group: proxy-views
   cancel-in-progress: false
 
 jobs:
