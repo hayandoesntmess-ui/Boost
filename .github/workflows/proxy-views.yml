@@ -5,16 +5,16 @@ on:
     inputs:
       channel:
         description: "Telegram channel username (without @)"
-        required: true
+        required: false
         default: "qqby8bitsoftworks"
         type: string
       posts:
-        description: "Post number(s), comma-separated (e.g. 3 or 1,2,3)"
-        required: true
-        default: "3"
+        description: "Post number(s), comma-separated (e.g. 3 or 3,4,5)"
+        required: false
+        default: "3,4,5"
         type: string
       pool_target:
-        description: "Verified proxies to collect per round"
+        description: "Verified proxies to collect per round (scheduled runs use 40)"
         required: false
         default: "40"
         type: string
@@ -29,7 +29,7 @@ on:
         default: "120"
         type: string
       max_runtime_minutes:
-        description: "Stop cleanly after N minutes (max job limit is 360)"
+        description: "Stop cleanly after N minutes (max job limit is 360; clamped to 345)"
         required: false
         default: "345"
         type: string
@@ -39,10 +39,23 @@ on:
         default: true
         type: boolean
 
+  # Daily timed run. GitHub cron is UTC: 01:30 UTC = 7:00 AM IST.
+  # To change the start time, edit the cron below (minute hour, UTC).
+  # The run stops cleanly after 345 minutes (5h45m), inside GitHub's
+  # 360-minute (6-hour) job limit, leaving headroom for setup and uploads.
+  schedule:
+    - cron: '30 1 * * *'
+
+concurrency:
+  group: proxy-daily
+  cancel-in-progress: false
+
 jobs:
   run:
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout repository
@@ -56,23 +69,95 @@ jobs:
       - name: Install dependencies
         run: python -m pip install --upgrade pip && pip install -r requirements.txt
 
+      - name: Resolve run settings (fixed defaults for scheduled runs)
+        id: cfg
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_POSTS: ${{ inputs.posts }}
+          INPUT_POOL_TARGET: ${{ inputs.pool_target }}
+          INPUT_MAX_CANDIDATES: ${{ inputs.max_candidates }}
+          INPUT_INTERVAL: ${{ inputs.interval }}
+          INPUT_MAX_RUNTIME: ${{ inputs.max_runtime_minutes }}
+          INPUT_PROBE_EMBED_ONLY: ${{ inputs.probe_embed_only }}
+        run: |
+          set -euo pipefail
+
+          MODE="manual"
+          if [ "$EVENT_NAME" = "schedule" ]; then MODE="scheduled"; fi
+
+          # Fixed defaults. Scheduled runs receive no inputs, so these apply
+          # as-is: channel qqby8bitsoftworks, posts 3,4,5, 40 proxies/round,
+          # probe all candidates, 120s between rounds, clean stop after
+          # 345 minutes, embed-only verification.
+          CHANNEL="${INPUT_CHANNEL:-qqby8bitsoftworks}"
+          POSTS="${INPUT_POSTS:-3,4,5}"
+          POOL_TARGET="${INPUT_POOL_TARGET:-40}"
+          MAX_CANDIDATES="${INPUT_MAX_CANDIDATES:-0}"
+          INTERVAL="${INPUT_INTERVAL:-120}"
+          MAX_RUNTIME="${INPUT_MAX_RUNTIME:-345}"
+          EMBED_ONLY="${INPUT_PROBE_EMBED_ONLY:-true}"
+
+          is_uint() { case "$1" in ''|*[!0-9]*) return 1;; *) return 0;; esac; }
+
+          case "$POSTS" in
+            ''|*[!0-9,]*|,*|*,|*,,*)
+              echo "::error::Invalid posts '$POSTS' (expected e.g. 3 or 3,4,5)"; exit 1 ;;
+          esac
+          is_uint "$POOL_TARGET"    || { echo "::error::pool_target must be a whole number"; exit 1; }
+          is_uint "$MAX_CANDIDATES" || { echo "::error::max_candidates must be a whole number"; exit 1; }
+          is_uint "$INTERVAL"       || { echo "::error::interval must be a whole number"; exit 1; }
+          is_uint "$MAX_RUNTIME"    || { echo "::error::max_runtime_minutes must be a whole number"; exit 1; }
+
+          [ "$POOL_TARGET" -ge 1 ] || POOL_TARGET=1
+          [ "$MAX_RUNTIME" -ge 5 ] || MAX_RUNTIME=5
+          [ "$MAX_RUNTIME" -le 345 ] || MAX_RUNTIME=345
+          if [ "$EMBED_ONLY" != "true" ]; then EMBED_ONLY="false"; fi
+
+          {
+            echo "channel=$CHANNEL"
+            echo "posts=$POSTS"
+            echo "pool_target=$POOL_TARGET"
+            echo "max_candidates=$MAX_CANDIDATES"
+            echo "interval=$INTERVAL"
+            echo "max_runtime=$MAX_RUNTIME"
+            echo "embed_only=$EMBED_ONLY"
+            echo "mode=$MODE"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Proxy View Runner ($MODE)"
+            echo ""
+            echo "| Setting | Value |"
+            echo "|---|---|"
+            echo "| Channel | $CHANNEL |"
+            echo "| Posts | $POSTS |"
+            echo "| Proxies per round | $POOL_TARGET |"
+            echo "| Max candidates/round | $MAX_CANDIDATES |"
+            echo "| Interval (s) | $INTERVAL |"
+            echo "| Max runtime (min) | $MAX_RUNTIME |"
+            echo "| Embed-only probe | $EMBED_ONLY |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Resolved: mode=$MODE channel=$CHANNEL posts=$POSTS pool_target=$POOL_TARGET max_candidates=$MAX_CANDIDATES interval=$INTERVAL max_runtime=$MAX_RUNTIME embed_only=$EMBED_ONLY"
+
       - name: Restore fired IP state
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: state.json
-          key: proxy-state-${{ inputs.channel }}-${{ github.run_id }}
+          key: proxy-state-${{ inputs.channel || 'qqby8bitsoftworks' }}-${{ github.run_id }}
           restore-keys: |
-            proxy-state-${{ inputs.channel }}-
+            proxy-state-${{ inputs.channel || 'qqby8bitsoftworks' }}-
 
       - name: Run proxy system
         env:
-          CH: ${{ inputs.channel }}
-          POSTS: ${{ inputs.posts }}
-          POOL_TARGET: ${{ inputs.pool_target }}
-          MAX_CANDIDATES: ${{ inputs.max_candidates }}
-          INTERVAL: ${{ inputs.interval }}
-          MAX_RUNTIME: ${{ inputs.max_runtime_minutes }}
-          EMBED_ONLY: ${{ inputs.probe_embed_only }}
+          CH: ${{ steps.cfg.outputs.channel }}
+          POSTS: ${{ steps.cfg.outputs.posts }}
+          POOL_TARGET: ${{ steps.cfg.outputs.pool_target }}
+          MAX_CANDIDATES: ${{ steps.cfg.outputs.max_candidates }}
+          INTERVAL: ${{ steps.cfg.outputs.interval }}
+          MAX_RUNTIME: ${{ steps.cfg.outputs.max_runtime }}
+          EMBED_ONLY: ${{ steps.cfg.outputs.embed_only }}
         run: |
           args=(
             --channel "$CH"
@@ -86,7 +171,15 @@ jobs:
           if [ "$EMBED_ONLY" = "true" ]; then
             args+=(--probe-embed-only)
           fi
+          echo "Running: python3 proxy_system.py ${args[*]}"
           python3 proxy_system.py "${args[@]}"
+
+      - name: Save fired IP state
+        if: ${{ always() && hashFiles('state.json') != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: proxy-state-${{ steps.cfg.outputs.channel }}-${{ github.run_id }}
 
       - name: Upload logs and state
         if: always()
