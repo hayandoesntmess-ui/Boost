@@ -126,6 +126,8 @@ def load_state():
 
 def save_state(state):
     state["updated"] = now_iso()
+    if "proxy_scores" not in state:
+        state["proxy_scores"] = {}
     tmp = STATE_PATH.with_suffix(".tmp")
     tmp.write_text(json.dumps(state, indent=1, sort_keys=True), encoding="utf-8")
     tmp.replace(STATE_PATH)
@@ -479,63 +481,110 @@ def run_round(args, state, round_no):
                 verified.extend(new_verified)
                 write_pool(verified, Path(args.pool_file))
                 log(f"pool: wrote {len(verified)} verified proxies to {args.pool_file}")
+    # Sort verified proxies by historical success score (ok - fail), best first.
+    # New proxies with no score yet score 0 and sit at the bottom.
+    def _score(c):
+        s = state.get("proxy_scores", {}).get(c["ip"], {})
+        return s.get("ok", 0) - s.get("fail", 0)
+    verified.sort(key=_score, reverse=True)
     if STOP.is_set() or args.dry_run:
         log("round: dry-run or stopping - not firing views")
         return
 
     fired = state["fired"]
-    fired_posts_before = {}  # post -> counter before fire
-    for post in posts:
-        if STOP.is_set():
-            break
-        # Fresh = this IP has never been fired at this exact channel/post.
-        fresh = [c for c in verified
-                 if fire_key(c["ip"], args.channel, post) not in fired]
-        spent = len(verified) - len(fresh)
-        log(f"fire: {len(fresh)} fresh IPs for {args.channel}/{post} "
-            f"({spent} already-used IPs skipped via state.json)")
-        if not fresh:
-            continue
-
-        before = tg_clean.read_counter(args.channel, post)
-        fired_posts_before[post] = before
-        log(f"fire: [{args.channel}/{post}] counter before = {before}  -> firing {len(fresh)} proxies (max {args.workers} concurrent)")
-        ok = fail = 0
-        with ThreadPoolExecutor(max_workers=args.workers) as ex:
-            fut2cand = {ex.submit(tg_clean.attempt_view, args.channel, post, c["url"], args.timeout): c
-                        for c in fresh}
-            for fut in as_completed(fut2cand):
-                cand = fut2cand[fut]
+    # Baseline counter reads (parallel, quick) for delta computation in the readback.
+    baseline = {}
+    if not args.dry_run:
+        with ThreadPoolExecutor(max_workers=max(1, len(posts))) as ex:
+            pre_futs = {ex.submit(tg_clean.read_counter, args.channel, post): post for post in posts}
+            for fut in as_completed(pre_futs):
+                post = pre_futs[fut]
                 try:
-                    status, detail = fut.result()
-                except Exception as e:
-                    status, detail = "fail", f"{type(e).__name__}: {str(e)[:80]}"
-                # Record EVERY attempt (ok or fail): a fail may still have reached
-                # /v/, and re-burning the same IP adds ~0 anyway. Persist eagerly.
-                fired[fire_key(cand["ip"], args.channel, post)] = now_iso()
-                save_state(state)
-                if status == "ok":
-                    ok += 1
-                    log(f"fire: [{args.channel}/{post}] [OK] {cand['url']} - {detail}")
-                else:
-                    fail += 1
-                    log(f"fire: [{args.channel}/{post}] [FAIL] {cand['url']} - {detail}")
-                if STOP.is_set():
-                    for f in fut2cand:
-                        f.cancel()
-                    break
-        log(f"fire: round {round_no} ({args.channel}/{post}) accepted {ok}/{len(fresh)} (fail {fail})")
+                    baseline[post] = fut.result()
+                except Exception:
+                    baseline[post] = "?"
+    # Collect all (cand, post) fire tasks across all target posts so fires
+    # from different posts overlap in time (parallel fire across posts).
+    fire_tasks = []
+    for post in posts:
+        fresh = [c for c in verified if fire_key(c["ip"], args.channel, post) not in fired]
+        for c in fresh:
+            fire_tasks.append((c, post))
+        log(f"fire: {len(fresh)} fresh IPs for {args.channel}/{post} "
+            f"({len(verified) - len(fresh)} already-used IPs skipped via state.json)")
+    if not fire_tasks:
+        log("fire: no fresh proxy/post pairs; skipping fire phase")
+        return
+    log(f"fire: firing {len(fire_tasks)} proxy/post pairs across {len(posts)} post(s) "
+        f"(max {args.workers} concurrent, fire_timeout={args.fire_timeout}s)")
 
-    # ─── Single counter readback after all posts fired (avoids 5+15+30s waits per post) ───
-    if fired_posts_before and not STOP.is_set() and not args.dry_run:
-        if not STOP.is_set():
-            sleep_interruptible(20)
-        if not STOP.is_set():
-            for post, before in fired_posts_before.items():
+    ok = fail = 0
+    ok_by_post = {post: 0 for post in posts}
+    fail_by_post = {post: 0 for post in posts}
+    with ThreadPoolExecutor(max_workers=args.workers) as ex:
+        fut2item = {
+            ex.submit(tg_clean.attempt_view, args.channel, post, c["url"], args.fire_timeout): (c, post)
+            for (c, post) in fire_tasks
+        }
+        for fut in as_completed(fut2item):
+            item = fut2item[fut]
+            c, post = item
+            try:
+                status, detail = fut.result()
+            except Exception as e:
+                status, detail = "fail", f"{type(e).__name__}: {str(e)[:80]}"
+            # Update proxy success score (ok vs fail) so future rounds can
+            # prioritize historically more successful proxies.
+            if "proxy_scores" not in state:
+                state["proxy_scores"] = {}
+            if c["ip"] not in state["proxy_scores"]:
+                state["proxy_scores"][c["ip"]] = {"ok": 0, "fail": 0}
+            if status == "ok":
+                state["proxy_scores"][c["ip"]]["ok"] += 1
+                ok += 1
+                ok_by_post[post] += 1
+                log(f"fire: [{args.channel}/{post}] [OK] {c['url']} - {detail}")
+            else:
+                state["proxy_scores"][c["ip"]]["fail"] += 1
+                fail += 1
+                fail_by_post[post] += 1
+                log(f"fire: [{args.channel}/{post}] [FAIL] {c['url']} - {detail}")
+            # Record EVERY attempt (ok or fail): a fail may still have reached
+            # /v/, and re-burning the same IP adds ~0 anyway. Persist eagerly.
+            fired[fire_key(c["ip"], args.channel, post)] = now_iso()
+            save_state(state)
+            if STOP.is_set():
+                for f in fut2item:
+                    f.cancel()
+                break
+
+    summary_parts = [f"{p}: ok {ok_by_post[p]}/fail {fail_by_post[p]}" for p in posts]
+    log(f"fire: round {round_no} accepted {ok}/{len(fire_tasks)} (fail {fail}) | " + " | ".join(summary_parts))
+
+    # Early-stop counter readback: poll up to 20s total; stop as soon as any
+    # post's counter advances past its baseline (avoids the fixed 20s wait
+    # when Telegram has already applied all views).
+    if not args.dry_run:
+        deadline = time.time() + 20  # max total wait 20s
+        saw_delta = False
+        while not STOP.is_set() and time.time() < deadline and not saw_delta:
+            sleep_interruptible(3)
+            if STOP.is_set():
+                break
+            for post in posts:
                 now = tg_clean.read_counter(args.channel, post)
-                delta = int(now) - int(before) if now.isdigit() and before.isdigit() else None
-                delta_txt = f" (Δ+{delta})" if delta is not None else ""
-                log(f"counter: [{args.channel}/{post}] after readback = {now} (before {before}){delta_txt}")
+                b = baseline.get(post, "?")
+                if now.isdigit() and b.isdigit():
+                    try:
+                        if int(now) > int(b):
+                            saw_delta = True
+                            log(f"counter: [{args.channel}/{post}] advanced to {now} (base {b})")
+                            break
+                    except ValueError:
+                        pass
+        for post in posts:
+            now = tg_clean.read_counter(args.channel, post)
+            log(f"counter: [{args.channel}/{post}] final={now} (base={baseline.get(post, '?')})")
 
 
 def sleep_interruptible(seconds):
@@ -562,7 +611,9 @@ def main():
     ap.add_argument("--workers", type=int, default=50,
                     help="concurrent verify/fire workers")
     ap.add_argument("--timeout", type=int, default=10,
-                    help="per-request timeout seconds")
+                    help="per-request timeout seconds (verify step)")
+    ap.add_argument("--fire-timeout", type=int, default=8,
+                    help="per-fire attempt timeout seconds (default 8; lowered from 25 for speed)")
     ap.add_argument("--pool-file", default=str(POOL_PATH))
     ap.add_argument("--state-file", default=str(STATE_PATH),
                     help="override state.json path (used in tests)")
@@ -590,10 +641,13 @@ def main():
 
     STATE_PATH = Path(args.state_file)
     state = load_state()
+    if "proxy_scores" not in state:
+        state["proxy_scores"] = {}
     posts_label = ",".join(args.parsed_posts)
     log(f"start: target {args.channel}/[{posts_label}] rounds={args.rounds or 'forever'} "
         f"interval={args.interval}s pool_target={args.pool_target} "
-        f"probe={'embed-only' if args.probe_embed_only else 'full-flow'} dry_run={args.dry_run}"
+        ("probe=" + ("embed-only" if args.probe_embed_only else "full-flow") +
+         f" dry_run={args.dry_run}")
         + (f" max_runtime={args.max_runtime_minutes}m" if args.max_runtime_minutes else ""))
     log(f"state: {len(state['fired'])} (ip|channel|post) entries already recorded in {STATE_PATH}")
 
