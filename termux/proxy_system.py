@@ -646,7 +646,8 @@ def main():
     posts_label = ",".join(args.parsed_posts)
     log(f"start: target {args.channel}/[{posts_label}] rounds={args.rounds or 'forever'} "
         f"interval={args.interval}s pool_target={args.pool_target} "
-        ("probe=" + ("embed-only" if args.probe_embed_only else "full-flow") +
+        + f" fire_timeout={args.fire_timeout}s"
+        + ("probe=" + ("embed-only" if args.probe_embed_only else "full-flow") +
          f" dry_run={args.dry_run}")
         + (f" max_runtime={args.max_runtime_minutes}m" if args.max_runtime_minutes else ""))
     log(f"state: {len(state['fired'])} (ip|channel|post) entries already recorded in {STATE_PATH}")
